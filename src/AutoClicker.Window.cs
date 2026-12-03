@@ -1,0 +1,718 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Windows.Forms;
+
+namespace DesktopAutoClicker
+{
+    internal sealed class Marker : Form
+    {
+        private readonly ClickPoint point;
+        private Point dragOffset;
+        internal int Number { get; set; }
+        internal bool Selected { get; set; }
+        internal event Action<ClickPoint> Picked;
+        internal event Action<ClickPoint, Point> Moved;
+
+        internal Marker(ClickPoint point)
+        {
+            this.point = point;
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            StartPosition = FormStartPosition.Manual;
+            ClientSize = new Size(44, 44);
+            Cursor = Cursors.SizeAll;
+            using (var circle = new GraphicsPath())
+            {
+                circle.AddEllipse(ClientRectangle);
+                Region = new Region(circle);
+            }
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams settings = base.CreateParams;
+                settings.ExStyle |= 0x00000080;
+                return settings;
+            }
+        }
+
+        internal void Place()
+        {
+            Point location = KeepOnScreen(new Point(point.X, point.Y));
+            Location = new Point(location.X - Width / 2, location.Y - Height / 2);
+            Text = "点位 " + Number;
+            Invalidate();
+        }
+
+        internal static Point KeepOnScreen(Point point)
+        {
+            Rectangle bounds = Screen.FromPoint(point).Bounds;
+            return new Point(Math.Max(bounds.Left, Math.Min(bounds.Right - 1, point.X)),
+                Math.Max(bounds.Top, Math.Min(bounds.Bottom - 1, point.Y)));
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var fill = new SolidBrush(Selected ? Color.FromArgb(96, 49, 171) : Color.FromArgb(51, 68, 162)))
+            using (var ring = new Pen(Color.White, 2))
+            {
+                args.Graphics.FillEllipse(fill, ClientRectangle);
+                args.Graphics.DrawEllipse(ring, 2, 2, Width - 5, Height - 5);
+            }
+            TextRenderer.DrawText(args.Graphics, Number.ToString(CultureInfo.InvariantCulture), SystemFonts.MessageBoxFont,
+                ClientRectangle, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs args)
+        {
+            base.OnMouseDown(args);
+            if (args.Button != MouseButtons.Left)
+                return;
+
+            dragOffset = new Point(args.X - Width / 2, args.Y - Height / 2);
+            Capture = true;
+            if (Picked != null)
+                Picked(point);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs args)
+        {
+            base.OnMouseMove(args);
+            if (!Capture || (args.Button & MouseButtons.Left) == 0 || Moved == null)
+                return;
+
+            Point cursor = PointToScreen(args.Location);
+            Moved(point, KeepOnScreen(new Point(cursor.X - dragOffset.X, cursor.Y - dragOffset.Y)));
+        }
+
+        protected override void OnMouseUp(MouseEventArgs args)
+        {
+            base.OnMouseUp(args);
+            if (args.Button == MouseButtons.Left)
+                Capture = false;
+        }
+    }
+
+    public sealed class ClickerWindow : Form
+    {
+        private const int ToggleId = 1;
+        private const int StopId = 2;
+        private const string LeftName = "左键";
+        private const string RightName = "右键";
+        private readonly List<ClickPoint> points = new List<ClickPoint>();
+        private readonly Dictionary<ClickPoint, Marker> markers = new Dictionary<ClickPoint, Marker>();
+        private readonly Playback playback;
+        private readonly DataGridView grid = new DataGridView();
+        private readonly Label status = new Label();
+        private readonly Label shortcutHelp = new Label();
+        private readonly CheckBox repeat = new CheckBox { Text = "循环", Checked = true, AutoSize = true };
+        private readonly CheckBox showMarkers = new CheckBox { Text = "显示点位", Checked = true, AutoSize = true };
+        private readonly FlowLayoutPanel tools;
+        private readonly Button removeButton;
+        private readonly Button upButton;
+        private readonly Button downButton;
+        private readonly Button startButton;
+        private readonly Button stopButton;
+        private string toggleKey;
+        private string stopKey;
+        private bool updatingRows;
+        private bool profileDialogOpen;
+        private bool disposed;
+
+        public ClickerWindow() : this(NativeInput.Move, NativeInput.Send) { }
+
+        internal ClickerWindow(Action<Point> move, Action<ClickButton, bool> send)
+        {
+            playback = new Playback(move, send);
+            playback.Completed += delegate { ReturnToEditor("已完成一轮。"); };
+            playback.Failed += delegate(Exception error) { ReturnToEditor("已停止。" + error.Message); };
+
+            Text = "多点连点器";
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = SystemFonts.MessageBoxFont;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(770, 430);
+            MinimumSize = new Size(710, 385);
+            BackColor = Color.White;
+
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 12, 18, 12), ColumnCount = 1, RowCount = 5 };
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            Controls.Add(root);
+
+            var guide = new Label { Text = "拖动屏幕上的编号圆点设置位置。等待时间从松开按键后开始计算。", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+            root.Controls.Add(guide, 0, 0);
+
+            tools = ButtonRow();
+            MakeButton(tools, "+ 添加点位", 92, AddPoint);
+            removeButton = MakeButton(tools, "删除", 57, DeletePoint);
+            upButton = MakeButton(tools, "上移", 57, delegate { ShiftPoint(-1); });
+            downButton = MakeButton(tools, "下移", 57, delegate { ShiftPoint(1); });
+            Button open = MakeButton(tools, "打开配置", 82, OpenProfile);
+            open.Margin = new Padding(16, 5, 6, 3);
+            MakeButton(tools, "保存配置", 82, SaveProfile);
+            showMarkers.Margin = new Padding(16, 11, 3, 3);
+            showMarkers.CheckedChanged += delegate { RefreshMarkers(); };
+            tools.Controls.Add(showMarkers);
+            root.Controls.Add(tools, 0, 1);
+
+            BuildGrid();
+            root.Controls.Add(grid, 0, 2);
+
+            var actions = ButtonRow();
+            actions.Padding = new Padding(0, 5, 0, 0);
+            startButton = MakeButton(actions, "开始", 105, TogglePlayback);
+            startButton.FlatStyle = FlatStyle.Flat;
+            startButton.FlatAppearance.BorderSize = 0;
+            startButton.BackColor = Color.FromArgb(51, 68, 162);
+            startButton.ForeColor = Color.White;
+            stopButton = MakeButton(actions, "停止", 70, StopPlayback);
+            repeat.Margin = new Padding(12, 11, 0, 0);
+            actions.Controls.Add(repeat);
+            shortcutHelp.AutoSize = true;
+            shortcutHelp.Margin = new Padding(16, 11, 0, 0);
+            actions.Controls.Add(shortcutHelp);
+            root.Controls.Add(actions, 0, 3);
+
+            status.Dock = DockStyle.Fill;
+            status.TextAlign = ContentAlignment.MiddleLeft;
+            status.ForeColor = Color.FromArgb(66, 74, 92);
+            status.AutoEllipsis = true;
+            status.Text = "添加第一个点位，或打开已保存的配置。";
+            root.Controls.Add(status, 0, 4);
+
+            VisibleChanged += delegate { RefreshMarkers(); };
+            Resize += delegate { RefreshMarkers(); };
+            UpdateControls();
+        }
+
+        private static FlowLayoutPanel ButtonRow()
+        {
+            return new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0) };
+        }
+
+        private static Button MakeButton(Control parent, string text, int width, Action action)
+        {
+            var button = new Button { Text = text, Size = new Size(width, 30), Margin = new Padding(0, 5, 6, 3) };
+            button.Click += delegate { action(); };
+            parent.Controls.Add(button);
+            return button;
+        }
+
+        private void BuildGrid()
+        {
+            grid.Dock = DockStyle.Fill;
+            grid.Margin = new Padding(0);
+            grid.BackgroundColor = Color.White;
+            grid.BorderStyle = BorderStyle.FixedSingle;
+            grid.AllowUserToAddRows = false;
+            grid.AllowUserToDeleteRows = false;
+            grid.AllowUserToResizeRows = false;
+            grid.RowHeadersVisible = false;
+            grid.MultiSelect = false;
+            grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            grid.ColumnHeadersHeight = 34;
+            grid.RowTemplate.Height = 30;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(245, 247, 252);
+            grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(225, 231, 254);
+            grid.DefaultCellStyle.SelectionForeColor = Color.FromArgb(25, 35, 66);
+
+            AddTextColumn("顺序", 60, true);
+            AddTextColumn("X", 85, false);
+            AddTextColumn("Y", 85, false);
+            var buttonColumn = new DataGridViewComboBoxColumn
+            {
+                HeaderText = "按键", FillWeight = 110, FlatStyle = FlatStyle.Flat,
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            };
+            buttonColumn.Items.AddRange(LeftName, RightName);
+            grid.Columns.Add(buttonColumn);
+            AddTextColumn("长按 (ms)", 110, false);
+            AddTextColumn("等待 (ms)", 110, false);
+
+            grid.CellValidating += ValidateCell;
+            grid.CellParsing += ParseCell;
+            grid.CellValueChanged += ApplyCell;
+            grid.CellEndEdit += delegate(object sender, DataGridViewCellEventArgs args)
+            {
+                if (args.RowIndex >= 0)
+                {
+                    DataGridViewRow row = grid.Rows[args.RowIndex];
+                    if (row.ErrorText.Length > 0 && status.Text == row.ErrorText)
+                        status.Text = "长按设为 0 时执行普通点击。";
+                    row.ErrorText = "";
+                }
+            };
+            grid.CurrentCellDirtyStateChanged += delegate
+            {
+                if (grid.IsCurrentCellDirty && grid.CurrentCell is DataGridViewComboBoxCell)
+                    grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            grid.SelectionChanged += delegate
+            {
+                if (!updatingRows)
+                {
+                    UpdateControls();
+                    RefreshMarkers();
+                }
+            };
+        }
+
+        private void AddTextColumn(string header, int weight, bool readOnly)
+        {
+            grid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = header, FillWeight = weight, ReadOnly = readOnly, ValueType = typeof(int),
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            });
+        }
+
+        private void ParseCell(object sender, DataGridViewCellParsingEventArgs args)
+        {
+            if (!IsNumberColumn(args.ColumnIndex))
+                return;
+
+            int value;
+            if (CheckNumber(args.RowIndex, args.ColumnIndex, args.Value, out value))
+                args.Value = value;
+            else
+                args.Value = grid.Rows[args.RowIndex].Cells[args.ColumnIndex].Value;
+            args.ParsingApplied = true;
+        }
+
+        private void ValidateCell(object sender, DataGridViewCellValidatingEventArgs args)
+        {
+            int value;
+            if (!updatingRows && grid.IsCurrentCellInEditMode && IsNumberColumn(args.ColumnIndex))
+                args.Cancel = !CheckNumber(args.RowIndex, args.ColumnIndex, args.FormattedValue, out value);
+        }
+
+        private static bool IsNumberColumn(int column)
+        {
+            return column > 0 && column != 3;
+        }
+
+        private bool CheckNumber(int row, int column, object input, out int value)
+        {
+            if (int.TryParse(Convert.ToString(input), out value) && (column < 4 || value >= 0))
+                return true;
+
+            string reason = column >= 4 ? "请输入 0 或正整数。" : "请输入整数坐标。";
+            grid.Rows[row].ErrorText = reason;
+            status.Text = reason;
+            return false;
+        }
+
+        private bool CommitSettings()
+        {
+            DataGridViewCell cell = grid.CurrentCell;
+            int value;
+            if (grid.EditingControl != null && cell != null && IsNumberColumn(cell.ColumnIndex) &&
+                !CheckNumber(cell.RowIndex, cell.ColumnIndex, grid.EditingControl.Text, out value))
+                return false;
+
+            return grid.EndEdit();
+        }
+
+        private void ApplyCell(object sender, DataGridViewCellEventArgs args)
+        {
+            if (updatingRows || args.RowIndex < 0 || args.ColumnIndex < 1)
+                return;
+
+            var row = grid.Rows[args.RowIndex];
+            var point = row.Tag as ClickPoint;
+            if (point == null)
+                return;
+
+            string text = Convert.ToString(row.Cells[args.ColumnIndex].Value);
+            if (args.ColumnIndex == 3)
+            {
+                point.Button = text == RightName ? ClickButton.Right : ClickButton.Left;
+                return;
+            }
+
+            int value;
+            if (!int.TryParse(text, out value))
+                return;
+
+            switch (args.ColumnIndex)
+            {
+                case 1: point.X = value; break;
+                case 2: point.Y = value; break;
+                case 4: point.HoldMs = value; break;
+                case 5: point.IntervalMs = value; break;
+            }
+            if (args.ColumnIndex <= 2)
+                RefreshMarkers();
+        }
+
+        private ClickPoint SelectedPoint
+        {
+            get { return grid.CurrentRow == null ? null : grid.CurrentRow.Tag as ClickPoint; }
+        }
+
+        private void UpdateControls()
+        {
+            if (startButton == null)
+                return;
+
+            int selected = points.IndexOf(SelectedPoint);
+            bool editing = !playback.Started;
+            var shortcut = toggleKey == null ? "开始键不可用" : toggleKey + " 开始 / 暂停";
+            shortcutHelp.Text = shortcut + "    " + (stopKey == null ? "停止键不可用" : stopKey + " 停止");
+
+            tools.Enabled = editing;
+            grid.Enabled = editing;
+            repeat.Enabled = editing;
+            removeButton.Enabled = selected >= 0;
+            upButton.Enabled = selected > 0;
+            downButton.Enabled = selected >= 0 && selected < points.Count - 1;
+            startButton.Enabled = points.Count > 0 && stopKey != null;
+            startButton.Text = playback.Started ? "继续" : "开始";
+            stopButton.Enabled = playback.Started;
+        }
+
+        private void RebuildRows(ClickPoint selected)
+        {
+            updatingRows = true;
+            try
+            {
+                grid.Rows.Clear();
+                for (int i = 0; i < points.Count; i++)
+                {
+                    ClickPoint point = points[i];
+                    int row = grid.Rows.Add(i + 1, point.X, point.Y, point.Button == ClickButton.Right ? RightName : LeftName,
+                        point.HoldMs, point.IntervalMs);
+                    grid.Rows[row].Tag = point;
+                }
+                SelectPoint(selected);
+            }
+            finally { updatingRows = false; }
+
+            var deleted = new List<ClickPoint>(markers.Keys);
+            foreach (ClickPoint point in deleted)
+            {
+                if (!points.Contains(point))
+                {
+                    markers[point].Dispose();
+                    markers.Remove(point);
+                }
+            }
+            UpdateControls();
+            RefreshMarkers();
+        }
+
+        private void SelectPoint(ClickPoint point)
+        {
+            int index = points.IndexOf(point);
+            if (index >= 0 && !ReferenceEquals(SelectedPoint, point))
+                grid.CurrentCell = grid.Rows[index].Cells[0];
+        }
+
+        private void RefreshMarkers()
+        {
+            bool show = Visible && !disposed && !profileDialogOpen && WindowState != FormWindowState.Minimized &&
+                !playback.Started && showMarkers.Checked;
+            for (int i = 0; i < points.Count; i++)
+            {
+                ClickPoint point = points[i];
+                Marker marker;
+                if (!markers.TryGetValue(point, out marker))
+                {
+                    if (!show)
+                        continue;
+                    marker = new Marker(point);
+                    marker.Picked += delegate(ClickPoint selected)
+                    {
+                        if (CommitSettings())
+                            SelectPoint(selected);
+                    };
+                    marker.Moved += MovePoint;
+                    markers.Add(point, marker);
+                }
+                if (show)
+                {
+                    marker.Number = i + 1;
+                    marker.Selected = ReferenceEquals(SelectedPoint, point);
+                    marker.Place();
+                    if (!marker.Visible)
+                        marker.Show(this);
+                }
+                else if (marker.Visible)
+                    marker.Hide();
+            }
+        }
+
+        private void MovePoint(ClickPoint point, Point location)
+        {
+            int index = points.IndexOf(point);
+            point.X = location.X;
+            point.Y = location.Y;
+            updatingRows = true;
+            try
+            {
+                grid.Rows[index].Cells[1].Value = point.X;
+                grid.Rows[index].Cells[2].Value = point.Y;
+            }
+            finally { updatingRows = false; }
+
+            markers[point].Place();
+        }
+
+        private void AddPoint()
+        {
+            if (!CommitSettings())
+                return;
+
+            Rectangle desktop = Screen.FromControl(this).WorkingArea;
+            int offset = points.Count % 8 * 48;
+            int x = Right + 42 < desktop.Right ? Right + 34 : Math.Max(desktop.Left + 24, Left - 34);
+            int y = Math.Min(desktop.Bottom - 25, desktop.Top + 55 + offset);
+            var point = new ClickPoint { X = x, Y = y, IntervalMs = 100 };
+            points.Add(point);
+            showMarkers.Checked = true;
+            RebuildRows(point);
+            status.Text = "拖动编号圆点设置位置。长按设为 0 时执行普通点击。";
+        }
+
+        private void DeletePoint()
+        {
+            if (!CommitSettings() || SelectedPoint == null)
+                return;
+
+            int index = points.IndexOf(SelectedPoint);
+            points.RemoveAt(index);
+            RebuildRows(points.Count == 0 ? null : points[Math.Min(index, points.Count - 1)]);
+        }
+
+        private void ShiftPoint(int direction)
+        {
+            if (!CommitSettings() || SelectedPoint == null)
+                return;
+
+            ClickPoint point = SelectedPoint;
+            int index = points.IndexOf(point);
+            int target = index + direction;
+            if (target < 0 || target >= points.Count)
+                return;
+
+            points.RemoveAt(index);
+            points.Insert(target, point);
+            RebuildRows(point);
+        }
+
+        private void OpenProfile()
+        {
+            if (!CommitSettings())
+                return;
+
+            using (var dialog = new OpenFileDialog { Filter = "连点配置 (*.json)|*.json", RestoreDirectory = true })
+            {
+                if (!ChooseProfile(dialog))
+                    return;
+
+                try
+                {
+                    ClickProfile profile = ClickProfile.Load(dialog.FileName);
+                    points.Clear();
+                    points.AddRange(profile.Points);
+                    repeat.Checked = profile.Repeat;
+                    RebuildRows(points.Count > 0 ? points[0] : null);
+                    status.Text = "已打开 " + Path.GetFileName(dialog.FileName);
+                }
+                catch (Exception error)
+                {
+                    MessageBox.Show(this, error.Message, "无法打开配置", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void SaveProfile()
+        {
+            if (!CommitSettings())
+                return;
+
+            using (var dialog = new SaveFileDialog { Filter = "连点配置 (*.json)|*.json", DefaultExt = "json", RestoreDirectory = true })
+            {
+                if (!ChooseProfile(dialog))
+                    return;
+
+                try
+                {
+                    new ClickProfile { Version = 1, Points = points, Repeat = repeat.Checked }.Save(dialog.FileName);
+                    status.Text = "已保存 " + Path.GetFileName(dialog.FileName);
+                }
+                catch (Exception error)
+                {
+                    MessageBox.Show(this, error.Message, "无法保存配置", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private bool ChooseProfile(FileDialog dialog)
+        {
+            profileDialogOpen = true;
+            RefreshMarkers();
+            try { return dialog.ShowDialog(this) == DialogResult.OK; }
+            finally
+            {
+                profileDialogOpen = false;
+                RefreshMarkers();
+            }
+        }
+
+        private void TogglePlayback()
+        {
+            if (profileDialogOpen || disposed)
+                return;
+
+            if (playback.Running)
+            {
+                try
+                {
+                    playback.Pause();
+                    ReturnToEditor("已暂停。继续时从暂停的位置恢复。");
+                }
+                catch (Exception error) { ReturnToEditor(error.Message); }
+                return;
+            }
+
+            if (stopKey == null)
+            {
+                status.Text = "无法注册停止快捷键。释放 F7 或 Ctrl+Alt+F7 后重开连点器。";
+                return;
+            }
+            if (points.Count == 0 || !CommitSettings())
+                return;
+
+            for (int i = 0; i < points.Count; i++)
+            {
+                var position = new Point(points[i].X, points[i].Y);
+                if (Marker.KeepOnScreen(position) != position)
+                {
+                    status.Text = "点位 " + (i + 1) + " 不在当前屏幕范围内，请拖动圆点或修改坐标。";
+                    SelectPoint(points[i]);
+                    return;
+                }
+            }
+
+            try
+            {
+                Hide();
+                if (playback.Started)
+                    playback.Resume();
+                else
+                    playback.Start(points, repeat.Checked);
+            }
+            catch (Exception error) { ReturnToEditor(error.Message); }
+        }
+
+        private void StopPlayback()
+        {
+            if (!playback.Started)
+                return;
+
+            string message = "已停止。下次从点位 1 开始。";
+            try { playback.Stop(); }
+            catch (Exception error) { message = error.Message; }
+            ReturnToEditor(message);
+        }
+
+        private void ReturnToEditor(string message)
+        {
+            status.Text = message;
+            UpdateControls();
+            Show();
+            Activate();
+        }
+
+        private string RegisterShortcut(int id, uint key, string name)
+        {
+            if (NativeInput.RegisterHotKey(Handle, id, 0x4000, key))
+                return name;
+            if (NativeInput.RegisterHotKey(Handle, id, 0x4003, key))
+                return "Ctrl+Alt+" + name;
+            return null;
+        }
+
+        protected override void OnHandleCreated(EventArgs args)
+        {
+            base.OnHandleCreated(args);
+            toggleKey = RegisterShortcut(ToggleId, 0x75, "F6");
+            stopKey = RegisterShortcut(StopId, 0x76, "F7");
+            UpdateControls();
+            if (stopKey == null)
+                status.Text = "无法注册停止快捷键。释放 F7 或 Ctrl+Alt+F7 后重开连点器。";
+        }
+
+        protected override void OnHandleDestroyed(EventArgs args)
+        {
+            if (toggleKey != null)
+                NativeInput.UnregisterHotKey(Handle, ToggleId);
+            if (stopKey != null)
+                NativeInput.UnregisterHotKey(Handle, StopId);
+            base.OnHandleDestroyed(args);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0312)
+            {
+                if (message.WParam.ToInt32() == ToggleId)
+                    TogglePlayback();
+                if (message.WParam.ToInt32() == StopId)
+                    StopPlayback();
+            }
+            base.WndProc(ref message);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            try
+            {
+                if (disposing && !disposed)
+                {
+                    disposed = true;
+                    foreach (Marker marker in markers.Values)
+                        marker.Dispose();
+                    markers.Clear();
+                    playback.Dispose();
+                }
+            }
+            finally { base.Dispose(disposing); }
+        }
+
+        public static void Run()
+        {
+            IntPtr oldDpi = NativeInput.SetThreadDpiAwarenessContext(new IntPtr(-4));
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (var window = new ClickerWindow())
+                    Application.Run(window);
+            }
+            finally
+            {
+                if (oldDpi != IntPtr.Zero)
+                    NativeInput.SetThreadDpiAwarenessContext(oldDpi);
+            }
+        }
+    }
+}
