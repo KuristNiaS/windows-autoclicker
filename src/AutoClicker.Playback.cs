@@ -33,6 +33,7 @@ namespace DesktopAutoClicker
         [DataMember(IsRequired = true)] public int Version { get; set; }
         [DataMember(IsRequired = true)] public bool Repeat { get; set; }
         [DataMember(IsRequired = true)] public List<ClickPoint> Points { get; set; }
+        [DataMember(EmitDefaultValue = false)] public bool WindowRelative { get; set; }
 
         private static readonly DataContractJsonSerializer Serializer =
             new DataContractJsonSerializer(typeof(ClickProfile));
@@ -43,7 +44,7 @@ namespace DesktopAutoClicker
             using (FileStream file = File.OpenRead(path))
                 profile = (ClickProfile)Serializer.ReadObject(file);
 
-            if (profile == null || profile.Version != 1 || profile.Points == null)
+            if (profile == null || (profile.Version != 1 && profile.Version != 2) || profile.Points == null)
                 throw new InvalidDataException("配置格式或版本无法读取。");
 
             foreach (ClickPoint point in profile.Points)
