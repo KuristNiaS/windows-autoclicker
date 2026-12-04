@@ -105,6 +105,49 @@ namespace DesktopAutoClicker
         }
     }
 
+    internal sealed class RunControls : Form
+    {
+        internal RunControls(Action stop)
+        {
+            Text = "连点器";
+            Font = SystemFonts.MessageBoxFont;
+            ClientSize = new Size(112, 38);
+            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            ControlBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+
+            var button = new Button { Text = "停止  (Esc)", Dock = DockStyle.Fill };
+            button.Click += delegate { stop(); };
+            Controls.Add(button);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        internal bool TryPlace(IEnumerable<Screen> screens, List<ClickPoint> points)
+        {
+            foreach (Screen screen in screens)
+            {
+                Rectangle area = screen.WorkingArea;
+                area.Inflate(-8, -8);
+                for (int y = area.Bottom - Height; y >= area.Top; y -= Height)
+                {
+                    for (int x = area.Right - Width; x >= area.Left; x -= Width)
+                    {
+                        var bounds = new Rectangle(x, y, Width, Height);
+                        if (points.Exists(point => bounds.Contains(point.X, point.Y)))
+                            continue;
+
+                        Location = bounds.Location;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
     public sealed class ClickerWindow : Form
     {
         private const int ToggleId = 1;
@@ -114,6 +157,7 @@ namespace DesktopAutoClicker
         private readonly List<ClickPoint> points = new List<ClickPoint>();
         private readonly Dictionary<ClickPoint, Marker> markers = new Dictionary<ClickPoint, Marker>();
         private readonly Playback playback;
+        private readonly Timer escapeTimer = new Timer { Interval = 35 };
         private readonly DataGridView grid = new DataGridView();
         private readonly Label status = new Label();
         private readonly Label shortcutHelp = new Label();
@@ -127,6 +171,9 @@ namespace DesktopAutoClicker
         private readonly Button stopButton;
         private string toggleKey;
         private string stopKey;
+        private RunControls runControls;
+        private FormWindowState editorWindowState;
+        private bool fallbackRunning;
         private bool updatingRows;
         private bool profileDialogOpen;
         private bool disposed;
@@ -138,6 +185,11 @@ namespace DesktopAutoClicker
             playback = new Playback(move, send);
             playback.Completed += delegate { ReturnToEditor("已完成一轮。"); };
             playback.Failed += delegate(Exception error) { ReturnToEditor("已停止。" + error.Message); };
+            escapeTimer.Tick += delegate
+            {
+                if (NativeInput.EscapeIsDown())
+                    StopPlayback();
+            };
 
             Text = "多点连点器";
             StartPosition = FormStartPosition.CenterScreen;
@@ -197,7 +249,13 @@ namespace DesktopAutoClicker
             root.Controls.Add(status, 0, 4);
 
             VisibleChanged += delegate { RefreshMarkers(); };
-            Resize += delegate { RefreshMarkers(); };
+            Resize += delegate
+            {
+                if (fallbackRunning && WindowState != FormWindowState.Minimized)
+                    StopPlayback();
+                else
+                    RefreshMarkers();
+            };
             UpdateControls();
         }
 
@@ -374,8 +432,8 @@ namespace DesktopAutoClicker
 
             int selected = points.IndexOf(SelectedPoint);
             bool editing = !playback.Started;
-            var shortcut = toggleKey == null ? "开始键不可用" : toggleKey + " 开始 / 暂停";
-            shortcutHelp.Text = shortcut + "    " + (stopKey == null ? "停止键不可用" : stopKey + " 停止");
+            var shortcut = toggleKey == null ? "点击开始" : toggleKey + " 开始 / 暂停";
+            shortcutHelp.Text = shortcut + "    " + (stopKey == null ? "Esc 或从任务栏恢复以停止" : stopKey + " 停止");
 
             tools.Enabled = editing;
             grid.Enabled = editing;
@@ -383,7 +441,7 @@ namespace DesktopAutoClicker
             removeButton.Enabled = selected >= 0;
             upButton.Enabled = selected > 0;
             downButton.Enabled = selected >= 0 && selected < points.Count - 1;
-            startButton.Enabled = points.Count > 0 && stopKey != null;
+            startButton.Enabled = points.Count > 0;
             startButton.Text = playback.Started ? "继续" : "开始";
             stopButton.Enabled = playback.Started;
         }
@@ -593,11 +651,6 @@ namespace DesktopAutoClicker
                 return;
             }
 
-            if (stopKey == null)
-            {
-                status.Text = "无法注册停止快捷键。释放 F7 或 Ctrl+Alt+F7 后重开连点器。";
-                return;
-            }
             if (points.Count == 0 || !CommitSettings())
                 return;
 
@@ -614,13 +667,43 @@ namespace DesktopAutoClicker
 
             try
             {
-                Hide();
                 if (playback.Started)
                     playback.Resume();
                 else
                     playback.Start(points, repeat.Checked);
+
+                if (stopKey == null)
+                    StartFallbackControls();
+                else
+                    Hide();
             }
-            catch (Exception error) { ReturnToEditor(error.Message); }
+            catch (Exception error)
+            {
+                try { playback.Stop(); }
+                catch (Exception releaseError) { error = releaseError; }
+                ReturnToEditor(error.Message);
+            }
+        }
+
+        private void StartFallbackControls()
+        {
+            Screen preferred = Screen.FromControl(this);
+            var screens = new List<Screen> { preferred };
+            foreach (Screen screen in Screen.AllScreens)
+            {
+                if (!screen.Equals(preferred))
+                    screens.Add(screen);
+            }
+
+            editorWindowState = WindowState;
+            WindowState = FormWindowState.Minimized;
+            fallbackRunning = true;
+            escapeTimer.Start();
+
+            if (runControls == null)
+                runControls = new RunControls(StopPlayback);
+            if (runControls.TryPlace(screens, points))
+                runControls.Show();
         }
 
         private void StopPlayback()
@@ -636,6 +719,15 @@ namespace DesktopAutoClicker
 
         private void ReturnToEditor(string message)
         {
+            if (fallbackRunning)
+            {
+                fallbackRunning = false;
+                escapeTimer.Stop();
+                if (runControls != null)
+                    runControls.Hide();
+                if (WindowState == FormWindowState.Minimized)
+                    WindowState = editorWindowState;
+            }
             status.Text = message;
             UpdateControls();
             Show();
@@ -658,7 +750,7 @@ namespace DesktopAutoClicker
             stopKey = RegisterShortcut(StopId, 0x76, "F7");
             UpdateControls();
             if (stopKey == null)
-                status.Text = "无法注册停止快捷键。释放 F7 或 Ctrl+Alt+F7 后重开连点器。";
+                status.Text = "F7 不可用。运行时可以按 Esc 或点击浮动停止按钮。";
         }
 
         protected override void OnHandleDestroyed(EventArgs args)
@@ -689,6 +781,10 @@ namespace DesktopAutoClicker
                 if (disposing && !disposed)
                 {
                     disposed = true;
+                    fallbackRunning = false;
+                    escapeTimer.Dispose();
+                    if (runControls != null)
+                        runControls.Dispose();
                     foreach (Marker marker in markers.Values)
                         marker.Dispose();
                     markers.Clear();

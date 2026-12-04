@@ -109,6 +109,14 @@ namespace DesktopAutoClicker
         [DllImport("user32.dll")]
         internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int key);
+
+        internal static bool EscapeIsDown()
+        {
+            return GetAsyncKeyState(0x1B) < 0;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetCursorPos(int x, int y);
