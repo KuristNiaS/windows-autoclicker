@@ -154,9 +154,13 @@ namespace DesktopAutoClicker
         private const int StopId = 2;
         private const string LeftName = "左键";
         private const string RightName = "右键";
+        private const string ProfileFolder = "profiles";
+        private const string ProfileFile = "default.json";
         private readonly List<ClickPoint> points = new List<ClickPoint>();
         private readonly Dictionary<ClickPoint, Marker> markers = new Dictionary<ClickPoint, Marker>();
         private readonly Playback playback;
+        private readonly string profileDirectory;
+        private readonly string defaultProfilePath;
         private readonly Timer escapeTimer = new Timer { Interval = 35 };
         private readonly DataGridView grid = new DataGridView();
         private readonly Label status = new Label();
@@ -180,8 +184,11 @@ namespace DesktopAutoClicker
 
         public ClickerWindow() : this(NativeInput.Move, NativeInput.Send) { }
 
-        internal ClickerWindow(Action<Point> move, Action<ClickButton, bool> send)
+        internal ClickerWindow(Action<Point> move, Action<ClickButton, bool> send, string programDirectory = null)
         {
+            programDirectory = programDirectory ?? AppDomain.CurrentDomain.BaseDirectory;
+            profileDirectory = Path.Combine(programDirectory, ProfileFolder);
+            defaultProfilePath = Path.Combine(profileDirectory, ProfileFile);
             playback = new Playback(move, send);
             playback.Completed += delegate { ReturnToEditor("已完成一轮。"); };
             playback.Failed += delegate(Exception error) { ReturnToEditor("已停止。" + error.Message); };
@@ -580,7 +587,13 @@ namespace DesktopAutoClicker
             if (!CommitSettings())
                 return;
 
-            using (var dialog = new OpenFileDialog { Filter = "连点配置 (*.json)|*.json", RestoreDirectory = true })
+            using (var dialog = new OpenFileDialog
+            {
+                Filter = "连点配置 (*.json)|*.json",
+                InitialDirectory = Directory.Exists(profileDirectory) ? profileDirectory : Path.GetDirectoryName(profileDirectory),
+                FileName = File.Exists(defaultProfilePath) ? ProfileFile : "",
+                RestoreDirectory = true
+            })
             {
                 if (!ChooseProfile(dialog))
                     return;
@@ -606,20 +619,17 @@ namespace DesktopAutoClicker
             if (!CommitSettings())
                 return;
 
-            using (var dialog = new SaveFileDialog { Filter = "连点配置 (*.json)|*.json", DefaultExt = "json", RestoreDirectory = true })
+            try
             {
-                if (!ChooseProfile(dialog))
-                    return;
-
-                try
-                {
-                    new ClickProfile { Version = 1, Points = points, Repeat = repeat.Checked }.Save(dialog.FileName);
-                    status.Text = "已保存 " + Path.GetFileName(dialog.FileName);
-                }
-                catch (Exception error)
-                {
-                    MessageBox.Show(this, error.Message, "无法保存配置", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
+                Directory.CreateDirectory(profileDirectory);
+                new ClickProfile { Version = 1, Points = points, Repeat = repeat.Checked }.Save(defaultProfilePath);
+                status.Text = "已保存到 " + Path.Combine(ProfileFolder, ProfileFile);
+            }
+            catch (Exception error)
+            {
+                status.Text = "无法保存配置。";
+                MessageBox.Show(this, defaultProfilePath + Environment.NewLine + error.Message,
+                    "无法保存配置", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -796,12 +806,17 @@ namespace DesktopAutoClicker
 
         public static void Run()
         {
+            Run(AppDomain.CurrentDomain.BaseDirectory);
+        }
+
+        public static void Run(string programDirectory)
+        {
             IntPtr oldDpi = NativeInput.SetThreadDpiAwarenessContext(new IntPtr(-4));
             try
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var window = new ClickerWindow())
+                using (var window = new ClickerWindow(NativeInput.Move, NativeInput.Send, programDirectory))
                     Application.Run(window);
             }
             finally
