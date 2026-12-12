@@ -258,7 +258,11 @@ namespace DesktopAutoClicker
 
             var actions = ButtonRow();
             actions.Padding = new Padding(0, 5, 0, 0);
-            startButton = MakeButton(actions, "开始", 105, TogglePlayback);
+            startButton = MakeButton(actions, "开始", 105, delegate
+            {
+                if (!playback.Running)
+                    TogglePlayback();
+            });
             startButton.FlatStyle = FlatStyle.Flat;
             startButton.FlatAppearance.BorderSize = 0;
             startButton.BackColor = Color.FromArgb(51, 68, 162);
@@ -452,6 +456,8 @@ namespace DesktopAutoClicker
             }
             if (args.ColumnIndex <= 2)
                 RefreshMarkers();
+            if (args.ColumnIndex == 4)
+                UpdateControls();
         }
 
         private ClickPoint SelectedPoint
@@ -466,7 +472,11 @@ namespace DesktopAutoClicker
 
             int selected = points.IndexOf(SelectedPoint);
             bool editing = !playback.Started;
-            var shortcut = toggleKey == null ? "点击开始" : toggleKey + " 开始 / 暂停";
+            bool separatePause = IsBackgroundHoldSequence();
+            string shortcut = toggleKey == null ? "点击开始" : toggleKey + (separatePause ? " 开始 / 继续" : " 开始 / 暂停");
+            string pauseKey = hotkeys == null ? null : hotkeys.PauseKey;
+            if (separatePause && pauseKey != null)
+                shortcut += "    " + pauseKey + " 暂停";
             string stopHint = stopKey == null ? "Esc 或从任务栏恢复以停止" :
                 stopKey + (windowRelative ? " 停止" : " / Esc 停止");
             shortcutHelp.Text = shortcut + "    " + stopHint;
@@ -481,7 +491,7 @@ namespace DesktopAutoClicker
             removeButton.Enabled = selected >= 0;
             upButton.Enabled = selected > 0;
             downButton.Enabled = selected >= 0 && selected < points.Count - 1;
-            startButton.Enabled = points.Count > 0;
+            startButton.Enabled = points.Count > 0 && !playback.Running;
             startButton.Text = playback.Started ? "继续" : "开始";
             stopButton.Enabled = playback.Started;
         }
@@ -842,12 +852,8 @@ namespace DesktopAutoClicker
 
             if (playback.Running)
             {
-                try
-                {
-                    playback.Pause();
-                    ReturnToEditor("已暂停。继续时从暂停的位置恢复。");
-                }
-                catch (Exception error) { ReturnToEditor(error.Message); }
+                if (!IsBackgroundHoldSequence())
+                    PausePlayback();
                 return;
             }
 
@@ -882,6 +888,7 @@ namespace DesktopAutoClicker
                     playback.Start(points, repeat.Checked);
 
                 MinimizeForPlayback();
+                UpdateControls();
             }
             catch (Exception error)
             {
@@ -889,6 +896,24 @@ namespace DesktopAutoClicker
                 catch (Exception releaseError) { error = releaseError; }
                 ReturnToEditor(error.Message);
             }
+        }
+
+        private bool IsBackgroundHoldSequence()
+        {
+            return windowRelative && points.Exists(point => point.HoldMs > 0);
+        }
+
+        private void PausePlayback()
+        {
+            if (!playback.Running)
+                return;
+
+            try
+            {
+                playback.Pause();
+                ReturnToEditor("已暂停。继续时从暂停的位置恢复。");
+            }
+            catch (Exception error) { ReturnToEditor(error.Message); }
         }
 
         private void MinimizeForPlayback()
@@ -948,7 +973,7 @@ namespace DesktopAutoClicker
         protected override void OnLoad(EventArgs args)
         {
             base.OnLoad(args);
-            hotkeys = new HotkeyWindow(TogglePlayback, StopPlayback);
+            hotkeys = new HotkeyWindow(TogglePlayback, StopPlayback, PausePlayback);
             toggleKey = hotkeys.ToggleKey;
             stopKey = hotkeys.StopKey;
             UpdateControls();

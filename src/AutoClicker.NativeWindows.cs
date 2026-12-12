@@ -13,29 +13,44 @@ namespace DesktopAutoClicker
     {
         private const int ToggleId = 1;
         private const int StopId = 2;
+        private const int PauseId = 3;
+        private const uint NoRepeat = 0x4000;
+        private const uint CtrlAlt = 0x0003;
+        private const uint CtrlShift = 0x0006;
+        private const uint F6 = 0x75;
+        private const uint F7 = 0x76;
         private readonly Action toggle;
         private readonly Action stop;
+        private readonly Action pause;
+        private readonly uint toggleModifiers;
+        private readonly uint stopModifiers;
 
         internal string ToggleKey { get; private set; }
         internal string StopKey { get; private set; }
+        internal string PauseKey { get; private set; }
 
-        internal HotkeyWindow(Action toggle, Action stop)
+        internal HotkeyWindow(Action toggle, Action stop, Action pause)
         {
             this.toggle = toggle;
             this.stop = stop;
+            this.pause = pause;
             CreateHandle(new CreateParams { Parent = new IntPtr(-3) }); // HWND_MESSAGE
-            ToggleKey = Register(ToggleId, 0x75, "F6");
-            StopKey = Register(StopId, 0x76, "F7");
+            ToggleKey = Register(ToggleId, F6, "F6", out toggleModifiers);
+            StopKey = Register(StopId, F7, "F7", out stopModifiers);
+            if (NativeInput.RegisterHotKey(Handle, PauseId, NoRepeat | CtrlShift, F6))
+                PauseKey = "Ctrl+Shift+F6";
         }
 
-        private string Register(int id, uint key, string name)
+        private string Register(int id, uint key, string name, out uint modifiers)
         {
-            const uint noRepeat = 0x4000;
-            const uint controlAlt = 0x0003;
-            if (NativeInput.RegisterHotKey(Handle, id, noRepeat, key))
+            modifiers = 0;
+            if (NativeInput.RegisterHotKey(Handle, id, NoRepeat, key))
                 return name;
-            if (NativeInput.RegisterHotKey(Handle, id, noRepeat | controlAlt, key))
+            if (NativeInput.RegisterHotKey(Handle, id, NoRepeat | CtrlAlt, key))
+            {
+                modifiers = CtrlAlt;
                 return "Ctrl+Alt+" + name;
+            }
             return null;
         }
 
@@ -44,10 +59,15 @@ namespace DesktopAutoClicker
             if (message.Msg == 0x0312)
             {
                 int id = message.WParam.ToInt32();
-                if (id == ToggleId)
+                long keyData = message.LParam.ToInt64();
+                long key = (keyData >> 16) & 0xffff;
+                long modifiers = keyData & 0x000f;
+                if (id == ToggleId && ToggleKey != null && key == F6 && modifiers == toggleModifiers)
                     toggle();
-                if (id == StopId)
+                else if (id == StopId && StopKey != null && key == F7 && modifiers == stopModifiers)
                     stop();
+                else if (id == PauseId && PauseKey != null && key == F6 && modifiers == CtrlShift)
+                    pause();
                 return;
             }
             base.WndProc(ref message);
@@ -61,6 +81,8 @@ namespace DesktopAutoClicker
                 NativeInput.UnregisterHotKey(Handle, ToggleId);
             if (StopKey != null)
                 NativeInput.UnregisterHotKey(Handle, StopId);
+            if (PauseKey != null)
+                NativeInput.UnregisterHotKey(Handle, PauseId);
             DestroyHandle();
         }
     }
